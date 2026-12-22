@@ -158,8 +158,9 @@ function Resolve-PSLocalSessionIdentity {
                 "as it; create a service that runs as it instead.") -f $Identity)
     }
     if ($key -like 'NT TASK\*') {
-        throw (("'{0}' is an NT TASK virtual account. It can only be used by the scheduled " +
-                "task that owns it.") -f $Identity)
+        throw (("'{0}' is an NT TASK task-scoped group SID, not a user account. It is " +
+                "derived from a scheduled task's full path and added to that task's " +
+                "process token.") -f $Identity)
     }
 
     $sid = $null
@@ -182,8 +183,9 @@ function Resolve-PSLocalSessionIdentity {
                 "as it; create a service that runs as it instead.") -f $Identity)
     }
     if ($baseRid -eq 87) {
-        throw (("'{0}' is an NT TASK virtual account. It can only be used by the scheduled " +
-                "task that owns it.") -f $Identity)
+        throw (("'{0}' is an NT TASK task-scoped group SID, not a user account. It is " +
+                "derived from a scheduled task's full path and added to that task's " +
+                "process token.") -f $Identity)
     }
     if ($baseRid -in 18, 19, 20) {
         return [pscustomobject]@{

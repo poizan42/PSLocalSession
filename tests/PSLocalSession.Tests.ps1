@@ -223,7 +223,7 @@ Describe 'Passwordless identity resolution' {
             { Resolve-PSLocalSessionIdentity -Identity 'NT SERVICE\foo' } |
                 Should -Throw -ExpectedMessage '*NT SERVICE virtual account*'
             { Resolve-PSLocalSessionIdentity -Identity 'NT TASK\foo' } |
-                Should -Throw -ExpectedMessage '*NT TASK virtual account*'
+                Should -Throw -ExpectedMessage '*NT TASK task-scoped group SID*'
         }
 
         It 'builds a ServiceAccount task principal without a password' {

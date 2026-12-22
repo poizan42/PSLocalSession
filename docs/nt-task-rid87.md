@@ -72,8 +72,9 @@ versus SID-name mapping maintenance) was not needed to establish the token-shape
 ## Conclusion
 
 Keep RID 87 (`NT TASK\*`) out of `Test-PSLocalSessionVirtualSid` and unsupported by
-`-Identity`. The error wording should describe `NT TASK\*` as a task-derived group SID
-added to the owning task's token, not as a user account that the task "owns".
+`-Identity`. The module's error message describes `NT TASK\*` as a task-scoped group SID
+derived from a scheduled task's full path and added to that task's process token, not as a
+user account.
 
 ## References
 
