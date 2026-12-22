@@ -7,12 +7,15 @@ $script:BootstrapConnectTimeoutSeconds = 60
 $script:ControlMessageTimeoutMs = 30000
 $script:RunspaceTypeTable = $null
 
-# The target-side bootstrap and C# pipe helpers are separate files next to this
-# module so the target can execute a static script by path and antivirus software can
-# inspect both the script and the C# source.
+# The target-side bootstrap, virtual-account launcher, and C# helpers are separate
+# static files next to this module so the target can execute scripts by path and
+# antivirus software can inspect the scripts and C# sources.
 $script:BootstrapScriptPath = Join-Path $PSScriptRoot 'PSLocalSession.Bootstrap.ps1'
+$script:VirtualLauncherScriptPath = Join-Path $PSScriptRoot 'PSLocalSession.VirtualLauncher.ps1'
 $script:BootstrapSupportFiles = @(
     'PSLocalSession.Bootstrap.ps1'
+    'PSLocalSession.VirtualLauncher.ps1'
+    'PSLocalSession.VirtualLaunch.cs'
     'PSLocalSession.PipeServer.Core.cs'
     'PSLocalSession.PipeServer.Desktop.cs'
 )
@@ -73,12 +76,42 @@ function Resolve-PSLocalSessionUser {
     }
 }
 
-function Resolve-PSLocalSessionBuiltInIdentity {
-    <#  .SYNOPSIS Resolves a built-in passwordless account to its canonical name and SID.
+function Get-PSLocalSessionSidBaseRid {
+    <#  .SYNOPSIS Returns the base RID of a SID, or $null for a non-S-1-5 SID.
 
-        Task Scheduler can run a task directly as SYSTEM, LOCAL SERVICE, or NETWORK SERVICE
-        with a ServiceAccount principal. Those accounts have no password, so -Credential
-        cannot carry them. Other passwordless account types are not supported. #>
+        Virtual accounts occupy base RIDs 81..111 except 87 (NT TASK); 80 is NT SERVICE.
+        Ordinary domain/local accounts have S-1-5-21-... and built-ins have 18/19/20. #>
+    [OutputType([int])]
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Sid)
+
+    $match = [regex]::Match($Sid, '^S-1-5-(?<rid>\d+)(?:-|$)')
+    if (-not $match.Success) { return $null }
+    return [int]$match.Groups['rid'].Value
+}
+
+function Test-PSLocalSessionVirtualSid {
+    <#  .SYNOPSIS Whether a SID is in the VIRTUAL-provider logon band.
+
+        The provider authenticates base RID 81..111, except 87 (NT TASK). Base RID 80
+        (NT SERVICE) has its own service route and is deliberately outside this band. #>
+    [OutputType([bool])]
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Sid)
+
+    $rid = Get-PSLocalSessionSidBaseRid -Sid $Sid
+    return ($null -ne $rid -and $rid -ge 81 -and $rid -le 111 -and $rid -ne 87)
+}
+
+function Resolve-PSLocalSessionIdentity {
+    <#  .SYNOPSIS Resolves a -Identity value to canonical name, SID, and account kind.
+
+        Built-in service accounts (SYSTEM, LOCAL SERVICE, NETWORK SERVICE) use Task
+        Scheduler's ServiceAccount principal. Virtual accounts in the VIRTUAL-provider band
+        (for example IIS APPPOOL\DefaultAppPool) have no password and Task Scheduler will
+        not accept them as a principal, so they are reached by a SYSTEM worker that logs
+        them on with LogonUserExW and launches the target process. NT SERVICE and NT TASK
+        have their own service/task routes and are refused. #>
     [OutputType([pscustomobject])]
     [CmdletBinding()]
     param(
@@ -88,8 +121,9 @@ function Resolve-PSLocalSessionBuiltInIdentity {
     )
 
     $value = $Identity.Trim()
+    if ([string]::IsNullOrEmpty($value)) { throw '-Identity cannot be empty.' }
     $key = $value.ToUpperInvariant()
-    $accounts = @{
+    $builtInAccounts = @{
         'S-1-5-18'                     = 'NT AUTHORITY\SYSTEM'
         'SYSTEM'                       = 'NT AUTHORITY\SYSTEM'
         'LOCALSYSTEM'                  = 'NT AUTHORITY\SYSTEM'
@@ -107,10 +141,16 @@ function Resolve-PSLocalSessionBuiltInIdentity {
         'NT AUTHORITY\NETWORKSERVICE'  = 'NT AUTHORITY\NETWORK SERVICE'
     }
 
-    if ($accounts.ContainsKey($key)) {
+    if ($builtInAccounts.ContainsKey($key)) {
         # Do not use the supplied spelling: Task Scheduler and the pipe ACLs use the
         # canonical account name and SID.
-        return Resolve-PSLocalSessionUser -UserName $accounts[$key]
+        $resolved = Resolve-PSLocalSessionUser -UserName $builtInAccounts[$key]
+        return [pscustomobject]@{
+            UserName      = $resolved.UserName
+            Sid           = $resolved.Sid
+            IsCurrentUser = $resolved.IsCurrentUser
+            Kind          = 'BuiltIn'
+        }
     }
 
     if ($key -like 'NT SERVICE\*') {
@@ -121,15 +161,56 @@ function Resolve-PSLocalSessionBuiltInIdentity {
         throw (("'{0}' is an NT TASK virtual account. It can only be used by the scheduled " +
                 "task that owns it.") -f $Identity)
     }
-    if ($key -like 'IIS APPPOOL\*' -or $key -like 'NT VIRTUAL MACHINE\*' -or
-        $key -like 'WINDOW MANAGER\*' -or $key -like 'FONT DRIVER HOST\*') {
-        throw (("'{0}' is a Windows virtual account. Virtual accounts are not supported by " +
+
+    $sid = $null
+    $canonical = $value
+    if ($value -match '^S-1-[0-9-]+$') {
+        $sid = [System.Security.Principal.SecurityIdentifier]::new($value)
+        # Do not translate a raw SID to a name here: LogonUserExW for virtual
+        # accounts needs the DOMAIN\name form, and an unknown SID lookup can block
+        # on a domain trust timeout. Callers pass virtual accounts by name.
+    }
+    else {
+        $resolved = Resolve-PSLocalSessionUser -UserName $value
+        $sid = $resolved.Sid
+        $canonical = $resolved.UserName
+    }
+
+    $baseRid = Get-PSLocalSessionSidBaseRid -Sid $sid.Value
+    if ($baseRid -eq 80) {
+        throw (("'{0}' is an NT SERVICE virtual account. Task Scheduler cannot run a task " +
+                "as it; create a service that runs as it instead.") -f $Identity)
+    }
+    if ($baseRid -eq 87) {
+        throw (("'{0}' is an NT TASK virtual account. It can only be used by the scheduled " +
+                "task that owns it.") -f $Identity)
+    }
+    if ($baseRid -in 18, 19, 20) {
+        return [pscustomobject]@{
+            UserName      = $canonical
+            Sid           = $sid
+            IsCurrentUser = $sid.Value -eq [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            Kind          = 'BuiltIn'
+        }
+    }
+    if (Test-PSLocalSessionVirtualSid -Sid $sid.Value) {
+        return [pscustomobject]@{
+            UserName      = $canonical
+            Sid           = $sid
+            IsCurrentUser = $sid.Value -eq [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            Kind          = 'Virtual'
+        }
+    }
+
+    if ($value -match '\\.+\$$' -or $value -match '^[^\\@]+\$$') {
+        throw (("'{0}' is a gMSA or machine service account. These are not supported by " +
                 "New-LocalPSSession.") -f $Identity)
     }
 
-    throw (("'{0}' is not a built-in passwordless account. Use -Credential for an account " +
-            "with a password. -Identity accepts NT AUTHORITY\SYSTEM, " +
-            "NT AUTHORITY\LOCAL SERVICE, or NT AUTHORITY\NETWORK SERVICE.") -f $Identity)
+    throw (("'{0}' is not a built-in or virtual passwordless account. Use -Credential for " +
+            "an account with a password. -Identity accepts NT AUTHORITY\SYSTEM, " +
+            "NT AUTHORITY\LOCAL SERVICE, NT AUTHORITY\NETWORK SERVICE, or a Windows virtual " +
+            "account such as IIS APPPOOL\<pool>.") -f $Identity)
 }
 
 function Get-PSLocalSessionPowerShellPath {
@@ -218,6 +299,7 @@ function New-PSLocalSessionPipe {
         [Parameter(Mandatory)][string]$PipeName,
         [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$CallerSid,
         [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid,
+        [System.Security.Principal.SecurityIdentifier]$LauncherSid,
         [System.IO.Pipes.PipeDirection]$Direction = [System.IO.Pipes.PipeDirection]::InOut,
         [int]$InBufferSize = 4096,
         [int]$OutBufferSize = 4096
@@ -231,6 +313,15 @@ function New-PSLocalSessionPipe {
     if ($TargetSid.Value -ne $CallerSid.Value) {
         $security.AddAccessRule([System.IO.Pipes.PipeAccessRule]::new(
             $TargetSid,
+            [System.IO.Pipes.PipeAccessRights]::FullControl,
+            [System.Security.AccessControl.AccessControlType]::Allow))
+    }
+    if ($LauncherSid -and $LauncherSid.Value -ne $CallerSid.Value -and
+        $LauncherSid.Value -ne $TargetSid.Value) {
+        # Virtual-account launches run through a SYSTEM worker. It needs the control
+        # pipe only to report a logon/launch error before the target exists.
+        $security.AddAccessRule([System.IO.Pipes.PipeAccessRule]::new(
+            $LauncherSid,
             [System.IO.Pipes.PipeAccessRights]::FullControl,
             [System.Security.AccessControl.AccessControlType]::Allow))
     }
@@ -266,11 +357,12 @@ function New-PSLocalSessionControlPipe {
     param(
         [Parameter(Mandatory)][string]$PipeName,
         [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$CallerSid,
-        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid,
+        [System.Security.Principal.SecurityIdentifier]$LauncherSid
     )
 
     return New-PSLocalSessionPipe -PipeName $PipeName `
-        -CallerSid $CallerSid -TargetSid $TargetSid
+        -CallerSid $CallerSid -TargetSid $TargetSid -LauncherSid $LauncherSid
 }
 
 function Test-PSLocalSessionEffectiveAccess {
@@ -369,7 +461,8 @@ function Copy-PSLocalSessionBootstrapFiles {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$CallerSid,
-        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid,
+        [System.Security.Principal.SecurityIdentifier]$LauncherSid
     )
 
     $commonData = [Environment]::GetFolderPath('CommonApplicationData')
@@ -400,6 +493,15 @@ function Copy-PSLocalSessionBootstrapFiles {
     if ($TargetSid.Value -ne $CallerSid.Value) {
         $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
             $TargetSid,
+            [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
+            $inheritance,
+            $propagation,
+            [System.Security.AccessControl.AccessControlType]::Allow))
+    }
+    if ($LauncherSid -and $LauncherSid.Value -ne $CallerSid.Value -and
+        $LauncherSid.Value -ne $TargetSid.Value) {
+        $security.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $LauncherSid,
             [System.Security.AccessControl.FileSystemRights]::ReadAndExecute,
             $inheritance,
             $propagation,
@@ -445,6 +547,42 @@ function New-PSLocalSessionBootstrapArguments {
         '-ConnectTimeoutSeconds', [string]$ConnectTimeoutSeconds
         '-CallerIsDesktop', $(if ($CallerIsDesktop) { '1' } else { '0' })
     )
+}
+
+function New-PSLocalSessionVirtualLauncherArguments {
+    <#  .SYNOPSIS Builds the per-session arguments for the virtual-account SYSTEM launcher.
+
+        The launcher builds the target bootstrap command line from these values. Keeping
+        them as individual named arguments avoids nested command-line quoting. #>
+    [OutputType([string[]])]
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$TargetIdentity,
+        [Parameter(Mandatory)][string]$PowerShellPath,
+        [Parameter(Mandatory)][string]$BootstrapScriptPath,
+        [Parameter(Mandatory)][string]$PipeName,
+        [Parameter(Mandatory)][string]$ControlPipeName,
+        [Parameter(Mandatory)][string]$CallerSid,
+        [Parameter(Mandatory)][int]$ConnectTimeoutSeconds,
+        [Parameter(Mandatory)][bool]$CallerIsDesktop,
+        [switch]$NoProfile
+    )
+
+    $argumentList = [System.Collections.Generic.List[string]]::new()
+    foreach ($pair in @(
+            @('-TargetIdentity', $TargetIdentity),
+            @('-PowerShellPath', $PowerShellPath),
+            @('-BootstrapScriptPath', $BootstrapScriptPath),
+            @('-PipeName', $PipeName),
+            @('-ControlPipeName', $ControlPipeName),
+            @('-CallerSid', $CallerSid),
+            @('-ConnectTimeoutSeconds', [string]$ConnectTimeoutSeconds),
+            @('-CallerIsDesktop', $(if ($CallerIsDesktop) { '1' } else { '0' })))) {
+        $argumentList.Add($pair[0])
+        $argumentList.Add($pair[1])
+    }
+    if ($NoProfile) { $argumentList.Add('-NoProfile') }
+    return $argumentList.ToArray()
 }
 
 function New-PSLocalSessionTargetArguments {
@@ -715,17 +853,28 @@ function Start-PSLocalSessionScheduledTask {
         -InteractiveToken switch exists so tests can exercise the task plumbing without a
         second account's password; it registers the task with an interactive-logon
         principal instead. -Passwordless registers a ServiceAccount principal for a
-        built-in passwordless account and never stores a password. #>
+        built-in passwordless account and never stores a password. -VirtualLogon runs a
+        static SYSTEM launcher that logs a virtual account on and starts the target; Task
+        Scheduler cannot use a virtual account as a task principal. #>
     [OutputType([hashtable])]
     [CmdletBinding(DefaultParameterSetName = 'Password')]
     param(
         [Parameter(Mandatory)][string]$PowerShellPath,
-        [Parameter(Mandatory)][string]$BootstrapScriptPath,
-        [Parameter(Mandatory)][string[]]$BootstrapArguments,
+        [Parameter(Mandatory, ParameterSetName = 'Password')]
+        [Parameter(Mandatory, ParameterSetName = 'Interactive')]
+        [Parameter(Mandatory, ParameterSetName = 'Passwordless')]
+        [string]$BootstrapScriptPath,
+        [Parameter(Mandatory, ParameterSetName = 'Password')]
+        [Parameter(Mandatory, ParameterSetName = 'Interactive')]
+        [Parameter(Mandatory, ParameterSetName = 'Passwordless')]
+        [string[]]$BootstrapArguments,
         [Parameter(Mandatory, ParameterSetName = 'Password')][pscredential]$Credential,
         [Parameter(Mandatory)][string]$TargetUserName,
         [Parameter(Mandatory, ParameterSetName = 'Interactive')][switch]$InteractiveToken,
         [Parameter(Mandatory, ParameterSetName = 'Passwordless')][switch]$Passwordless,
+        [Parameter(Mandatory, ParameterSetName = 'Virtual')][switch]$VirtualLogon,
+        [Parameter(Mandatory, ParameterSetName = 'Virtual')][string]$LauncherScriptPath,
+        [Parameter(Mandatory, ParameterSetName = 'Virtual')][string[]]$LauncherArguments,
         [ValidateSet('Highest', 'Limited')][string]$RunLevel = 'Highest',
         [switch]$NoProfile
     )
@@ -737,9 +886,22 @@ function Start-PSLocalSessionScheduledTask {
     Remove-OrphanedPSLocalSessionTask
 
     $taskName = 'session-{0}' -f [guid]::NewGuid().ToString('N')
-    $arguments = @(New-PSLocalSessionTargetArguments -BootstrapScriptPath $BootstrapScriptPath `
-        -BootstrapArguments $BootstrapArguments -NoProfile:$NoProfile)
-    $argumentLine = ConvertTo-PSLocalSessionCommandLine -ArgumentList $arguments
+    if ($PSCmdlet.ParameterSetName -eq 'Virtual') {
+        $arguments = [System.Collections.Generic.List[string]]::new()
+        foreach ($argument in '-NoLogo', '-NonInteractive', '-NoProfile',
+                              '-ExecutionPolicy', 'Bypass', '-File', $LauncherScriptPath) {
+            $arguments.Add($argument)
+        }
+        foreach ($argument in $LauncherArguments) {
+            $arguments.Add($argument)
+        }
+        $argumentLine = ConvertTo-PSLocalSessionCommandLine -ArgumentList $arguments.ToArray()
+    }
+    else {
+        $arguments = @(New-PSLocalSessionTargetArguments -BootstrapScriptPath $BootstrapScriptPath `
+            -BootstrapArguments $BootstrapArguments -NoProfile:$NoProfile)
+        $argumentLine = ConvertTo-PSLocalSessionCommandLine -ArgumentList $arguments
+    }
 
     $action = New-ScheduledTaskAction -Execute $PowerShellPath -Argument $argumentLine `
         -WorkingDirectory ([System.IO.Path]::Combine($env:SystemRoot, 'System32'))
@@ -774,6 +936,16 @@ function Start-PSLocalSessionScheduledTask {
                         -Action $action -Settings $settings -Principal $principal `
                         -Force -ErrorAction Stop
                 }
+                elseif ($PSCmdlet.ParameterSetName -eq 'Virtual') {
+                    # The SYSTEM worker holds SeTcbPrivilege and logs the virtual account on.
+                    # Task Scheduler refuses the virtual account itself as a principal.
+                    $principal = New-PSLocalSessionTaskPrincipal `
+                        -TargetUserName 'NT AUTHORITY\SYSTEM' `
+                        -LogonType ServiceAccount -RunLevel $level
+                    $null = Register-ScheduledTask -TaskName $taskName -TaskPath $script:TaskPath `
+                        -Action $action -Settings $settings -Principal $principal `
+                        -Force -ErrorAction Stop
+                }
                 else {
                     $password = $Credential.GetNetworkCredential().Password
                     $null = Register-ScheduledTask -TaskName $taskName -TaskPath $script:TaskPath `
@@ -799,6 +971,7 @@ function Start-PSLocalSessionScheduledTask {
         $logonPath = switch ($PSCmdlet.ParameterSetName) {
             'Interactive' { 'Interactive' }
             'Passwordless' { 'Service' }
+            'Virtual' { 'Service' }
             default { 'Batch' }
         }
         $hint = Get-PSLocalSessionLogonErrorHint -Exception $_.Exception -LogonPath $logonPath
@@ -813,10 +986,14 @@ function Start-PSLocalSessionScheduledTask {
             }
             catch { }
         }
-        if ($hint) {
-            throw ("Could not start PowerShell as '{0}': {1}" -f $TargetUserName, $hint)
+        $failure = if ($PSCmdlet.ParameterSetName -eq 'Virtual') {
+            "Could not start the SYSTEM worker for virtual account '{0}'" -f $TargetUserName
         }
-        throw ("Could not start PowerShell as '{0}': {1}" -f $TargetUserName, $_.Exception.Message)
+        else {
+            "Could not start PowerShell as '{0}'" -f $TargetUserName
+        }
+        if ($hint) { throw ("{0}: {1}" -f $failure, $hint) }
+        throw ("{0}: {1}" -f $failure, $_.Exception.Message)
     }
     finally {
         $password = $null
@@ -1054,8 +1231,9 @@ function New-LocalPSSession {
 
         The launch method is selected automatically:
           - -CurrentUser      starts the target PowerShell directly.
-          - -Identity         uses a temporary scheduled task with a service-account
-                              logon; the caller must be elevated or LocalSystem.
+          - -Identity         uses a temporary scheduled task: a service-account principal
+                              for built-in accounts, or a SYSTEM launcher for virtual
+                              accounts. The caller must be elevated or LocalSystem.
           - elevated caller   uses a temporary scheduled task (batch logon).
           - non-elevated      uses CreateProcessWithLogonW (interactive logon).
 
@@ -1063,10 +1241,13 @@ function New-LocalPSSession {
         Credentials for the account that the session should run as.
 
     .PARAMETER Identity
-        Runs the target as a built-in passwordless account: NT AUTHORITY\SYSTEM,
-        NT AUTHORITY\LOCAL SERVICE, or NT AUTHORITY\NETWORK SERVICE. Task Scheduler is the
-        only route to these accounts, so the caller must be elevated (or LocalSystem).
-        Use -Credential for an account with a password.
+        Runs the target as a passwordless account. Built-in service accounts:
+        NT AUTHORITY\SYSTEM, NT AUTHORITY\LOCAL SERVICE, NT AUTHORITY\NETWORK SERVICE.
+        Windows virtual accounts: IIS APPPOOL\<pool> and other accounts in the virtual
+        logon SID band (for example Window Manager\* or Font Driver Host\*). Virtual
+        accounts are launched through a SYSTEM worker because Task Scheduler will not
+        accept them as a task principal. Both kinds require an elevated caller or
+        LocalSystem. Use -Credential for an account with a password.
 
     .PARAMETER CurrentUser
         Starts a session as the current user. Intended for diagnostics and testing.
@@ -1106,6 +1287,12 @@ function New-LocalPSSession {
     .EXAMPLE
         # From an elevated PowerShell
         $session = New-LocalPSSession -Identity 'NT AUTHORITY\SYSTEM' -NoProfile
+        Invoke-Command -Session $session -ScriptBlock { whoami }
+        Remove-PSSession -Session $session
+
+    .EXAMPLE
+        # From an elevated PowerShell; IIS application pool virtual account
+        $session = New-LocalPSSession -Identity 'IIS APPPOOL\DefaultAppPool' -NoProfile
         Invoke-Command -Session $session -ScriptBlock { whoami }
         Remove-PSSession -Session $session
     #>
@@ -1162,6 +1349,7 @@ function New-LocalPSSession {
     $callerSid = $callerIdentity.User
 
     $passwordlessLaunch = $false
+    $virtualLaunch = $false
     if ($PSCmdlet.ParameterSetName -eq 'CurrentUser') {
         # The token already carries the answer; do not depend on name resolution here.
         $target = [pscustomobject]@{
@@ -1174,13 +1362,27 @@ function New-LocalPSSession {
     elseif ($PSCmdlet.ParameterSetName -eq 'Identity') {
         # Validate the account before the elevation check so an ordinary account gets the
         # useful "use -Credential" message even from a non-elevated caller.
-        $target = Resolve-PSLocalSessionBuiltInIdentity -Identity $Identity
+        $target = Resolve-PSLocalSessionIdentity -Identity $Identity
         if (-not (Test-PSLocalSessionElevated)) {
+            if ($target.Kind -eq 'Virtual') {
+                throw ('Virtual account sessions require an elevated caller or LocalSystem. ' +
+                       'Run New-LocalPSSession from an elevated PowerShell.')
+            }
             throw ('Built-in service account sessions require an elevated caller or ' +
                    'LocalSystem. Run New-LocalPSSession from an elevated PowerShell.')
         }
-        $passwordlessLaunch = $true
-        $launchMethod = 'ScheduledTask'
+        if ($target.Kind -eq 'Virtual') {
+            if ($target.UserName -notmatch '^[^\\]+\\.+$') {
+                throw ("The virtual account '{0}' is not in DOMAIN\\name form. Pass the " +
+                       "virtual account name, for example 'IIS APPPOOL\\<pool>'." -f $Identity)
+            }
+            $virtualLaunch = $true
+            $launchMethod = 'VirtualLogon'
+        }
+        else {
+            $passwordlessLaunch = $true
+            $launchMethod = 'ScheduledTask'
+        }
     }
     else {
         $target = Resolve-PSLocalSessionUser -UserName $Credential.UserName
@@ -1213,8 +1415,22 @@ function New-LocalPSSession {
         -ConnectTimeoutSeconds $connectTimeoutSeconds -CallerIsDesktop $callerIsDesktop)
 
     $bootstrapScriptPath = $script:BootstrapScriptPath
+    $virtualLauncherScriptPath = $script:VirtualLauncherScriptPath
     $bootstrapStagingPath = $null
-    if (-not $target.IsCurrentUser) {
+    $systemSid = [System.Security.Principal.SecurityIdentifier]::new(
+        [System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    if ($virtualLaunch) {
+        # The virtual account (target) and the SYSTEM launcher both read these files, and
+        # the module may live under a caller profile neither can traverse. Always stage.
+        Write-Verbose ('Virtual account launch: staging the bootstrap, launcher, and C# ' +
+            'helpers for the caller, target, and LocalSystem.')
+        $bootstrapStagingPath = Copy-PSLocalSessionBootstrapFiles `
+            -CallerSid $callerSid -TargetSid $target.Sid -LauncherSid $systemSid
+        $bootstrapScriptPath = Join-Path $bootstrapStagingPath 'PSLocalSession.Bootstrap.ps1'
+        $virtualLauncherScriptPath = Join-Path $bootstrapStagingPath `
+            'PSLocalSession.VirtualLauncher.ps1'
+    }
+    elseif (-not $target.IsCurrentUser) {
         if (Test-PSLocalSessionPathUnderProfile -Path $bootstrapScriptPath) {
             Write-Verbose 'The module is under the caller profile; staging a copy.'
             $bootstrapStagingPath = Copy-PSLocalSessionBootstrapFiles `
@@ -1244,24 +1460,50 @@ function New-LocalPSSession {
     $success = $false
 
     try {
-        $controlPipe = New-PSLocalSessionControlPipe -PipeName $controlPipeName `
-            -CallerSid $callerSid -TargetSid $target.Sid
+        $controlPipeParameters = @{
+            PipeName  = $controlPipeName
+            CallerSid = $callerSid
+            TargetSid = $target.Sid
+        }
+        if ($virtualLaunch) {
+            # The SYSTEM launcher reports a logon/profile/process-creation failure here.
+            $controlPipeParameters['LauncherSid'] = $systemSid
+        }
+        $controlPipe = New-PSLocalSessionControlPipe @controlPipeParameters
         $connectionTask = $controlPipe.WaitForConnectionAsync()
 
-        if ($launchMethod -eq 'ScheduledTask') {
-            $taskParameters = @{
-                PowerShellPath       = $pwshPath
-                BootstrapScriptPath  = $bootstrapScriptPath
-                BootstrapArguments   = $bootstrapArguments
-                TargetUserName       = $target.UserName
-                RunLevel             = $RunLevel
-                NoProfile            = $NoProfile
-            }
-            if ($passwordlessLaunch) {
-                $taskParameters['Passwordless'] = $true
+        if ($launchMethod -eq 'ScheduledTask' -or $launchMethod -eq 'VirtualLogon') {
+            if ($virtualLaunch) {
+                $launcherArguments = @(New-PSLocalSessionVirtualLauncherArguments `
+                    -TargetIdentity $target.UserName -PowerShellPath $pwshPath `
+                    -BootstrapScriptPath $bootstrapScriptPath -PipeName $pipeName `
+                    -ControlPipeName $controlPipeName -CallerSid $callerSid.Value `
+                    -ConnectTimeoutSeconds $connectTimeoutSeconds `
+                    -CallerIsDesktop $callerIsDesktop -NoProfile:$NoProfile)
+                $taskParameters = @{
+                    PowerShellPath     = $pwshPath
+                    TargetUserName     = $target.UserName
+                    RunLevel           = $RunLevel
+                    VirtualLogon       = $true
+                    LauncherScriptPath = $virtualLauncherScriptPath
+                    LauncherArguments  = $launcherArguments
+                }
             }
             else {
-                $taskParameters['Credential'] = $Credential
+                $taskParameters = @{
+                    PowerShellPath       = $pwshPath
+                    BootstrapScriptPath  = $bootstrapScriptPath
+                    BootstrapArguments   = $bootstrapArguments
+                    TargetUserName       = $target.UserName
+                    RunLevel             = $RunLevel
+                    NoProfile            = $NoProfile
+                }
+                if ($passwordlessLaunch) {
+                    $taskParameters['Passwordless'] = $true
+                }
+                else {
+                    $taskParameters['Credential'] = $Credential
+                }
             }
             $task = Start-PSLocalSessionScheduledTask @taskParameters
 
@@ -1329,8 +1571,10 @@ function New-LocalPSSession {
 
         # The task only exists to obtain a batch logon. Once the process is running it is
         # independent of Task Scheduler, so remove the definition (and its stored password)
-        # immediately.
-        if ($task) {
+        # immediately. A virtual launch keeps its SYSTEM launcher task registered until the
+        # PSSession pipe is open, so a failure can stop the launcher (and its target via
+        # the kill-on-close job) instead of leaving an unreferenced virtual process.
+        if ($task -and -not $virtualLaunch) {
             Unregister-PSLocalSessionScheduledTask -Task $task
         }
 
@@ -1389,6 +1633,10 @@ function New-LocalPSSession {
             'LocalPSSessionRunLevel', $sessionRunLevel))
         $session.PSObject.Properties.Add([System.Management.Automation.PSNoteProperty]::new(
             'LocalPSSessionLaunchMethod', $launchMethod))
+
+        if ($task -and $virtualLaunch) {
+            Unregister-PSLocalSessionScheduledTask -Task $task
+        }
 
         # Ownership of the runspace now belongs to the session. The target process exits
         # when the PSSession is removed and the pipe disconnects.

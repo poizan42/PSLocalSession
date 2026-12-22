@@ -152,9 +152,9 @@ Describe 'User resolution' {
     }
 }
 
-Describe 'Built-in identity resolution' {
+Describe 'Passwordless identity resolution' {
     InModuleScope PSLocalSession {
-        It 'accepts canonical names, aliases, and raw SIDs' {
+        It 'accepts built-in names, aliases, and raw SIDs' {
             $cases = @{
                 'NT AUTHORITY\SYSTEM'          = 'S-1-5-18'
                 'SYSTEM'                       = 'S-1-5-18'
@@ -169,23 +169,61 @@ Describe 'Built-in identity resolution' {
             }
 
             foreach ($case in $cases.GetEnumerator()) {
-                $resolved = Resolve-PSLocalSessionBuiltInIdentity -Identity $case.Key
+                $resolved = Resolve-PSLocalSessionIdentity -Identity $case.Key
                 $resolved.Sid.Value | Should -Be $case.Value
+                $resolved.Kind | Should -Be 'BuiltIn'
             }
         }
 
-        It 'rejects an ordinary account and points at -Credential' {
-            { Resolve-PSLocalSessionBuiltInIdentity -Identity '.\PSLocalSessionNoSuchAccount' } |
-                Should -Throw -ExpectedMessage '*not a built-in passwordless account*Use -Credential*'
+        It 'classifies the virtual-account SID band' {
+            foreach ($sid in 'S-1-5-81-1', 'S-1-5-82-1-2-3-4', 'S-1-5-83-1-2-3-4',
+                             'S-1-5-111-1') {
+                Get-PSLocalSessionSidBaseRid -Sid $sid | Should -Be (
+                    [int]([regex]::Match($sid, '^S-1-5-(\d+)').Groups[1].Value))
+                Test-PSLocalSessionVirtualSid -Sid $sid | Should -BeTrue
+            }
+            foreach ($sid in 'S-1-5-80-1-2-3-4', 'S-1-5-87-1-2-3-4',
+                             'S-1-5-112-1', 'S-1-5-18',
+                             'S-1-5-21-1-2-3-500') {
+                Test-PSLocalSessionVirtualSid -Sid $sid | Should -BeFalse
+            }
+            Get-PSLocalSessionSidBaseRid -Sid 'S-1-5-21-1-2-3-500' | Should -Be 21
+            Get-PSLocalSessionSidBaseRid -Sid 'S-1-16-8192' | Should -BeNullOrEmpty
         }
 
-        It 'rejects virtual accounts that Task Scheduler cannot use as a principal' {
-            { Resolve-PSLocalSessionBuiltInIdentity -Identity 'NT SERVICE\foo' } |
+        It 'classifies a raw virtual SID as virtual' {
+            $resolved = Resolve-PSLocalSessionIdentity -Identity 'S-1-5-82-1-2-3-4'
+            $resolved.Kind | Should -Be 'Virtual'
+            $resolved.Sid.Value | Should -Be 'S-1-5-82-1-2-3-4'
+        }
+
+        It 'resolves an IIS application pool name when it exists' {
+            $sid = $null
+            try {
+                $sid = ([System.Security.Principal.NTAccount]'IIS APPPOOL\DefaultAppPool').
+                    Translate([System.Security.Principal.SecurityIdentifier])
+            }
+            catch {
+                Set-ItResult -Skipped -Because 'IIS APPPOOL\DefaultAppPool is not available'
+                return
+            }
+
+            $resolved = Resolve-PSLocalSessionIdentity -Identity 'IIS APPPOOL\DefaultAppPool'
+            $resolved.Kind | Should -Be 'Virtual'
+            $resolved.Sid.Value | Should -Be $sid.Value
+            $resolved.UserName | Should -Be 'IIS APPPOOL\DefaultAppPool'
+        }
+
+        It 'rejects an ordinary account and points at -Credential' {
+            { Resolve-PSLocalSessionIdentity -Identity 'S-1-5-21-1-2-3-500' } |
+                Should -Throw -ExpectedMessage '*not a built-in or virtual passwordless account*Use -Credential*'
+        }
+
+        It 'rejects NT SERVICE and NT TASK accounts toward their own routes' {
+            { Resolve-PSLocalSessionIdentity -Identity 'NT SERVICE\foo' } |
                 Should -Throw -ExpectedMessage '*NT SERVICE virtual account*'
-            { Resolve-PSLocalSessionBuiltInIdentity -Identity 'NT TASK\foo' } |
+            { Resolve-PSLocalSessionIdentity -Identity 'NT TASK\foo' } |
                 Should -Throw -ExpectedMessage '*NT TASK virtual account*'
-            { Resolve-PSLocalSessionBuiltInIdentity -Identity 'IIS APPPOOL\DefaultAppPool' } |
-                Should -Throw -ExpectedMessage '*virtual account*not supported*'
         }
 
         It 'builds a ServiceAccount task principal without a password' {
@@ -197,6 +235,23 @@ Describe 'Built-in identity resolution' {
                 $principal.LogonType | Should -Be 'ServiceAccount'
                 $principal.RunLevel | Should -Be 'Limited'
             }
+        }
+
+        It 'builds launcher arguments without inline script text' {
+            $arguments = New-PSLocalSessionVirtualLauncherArguments `
+                -TargetIdentity 'IIS APPPOOL\DefaultAppPool' `
+                -PowerShellPath 'C:\Program Files\PowerShell\7\pwsh.exe' `
+                -BootstrapScriptPath 'C:\ProgramData\PSLocalSession-test\PSLocalSession.Bootstrap.ps1' `
+                -PipeName 'PSLocalSession.session' `
+                -ControlPipeName 'PSLocalSession.ctl' `
+                -CallerSid 'S-1-5-21-1-2-3-1001' `
+                -ConnectTimeoutSeconds 60 -CallerIsDesktop $true -NoProfile
+            $arguments | Should -Contain '-TargetIdentity'
+            $arguments | Should -Contain 'IIS APPPOOL\DefaultAppPool'
+            $arguments | Should -Contain '-BootstrapScriptPath'
+            $arguments | Should -Contain '-PowerShellPath'
+            $arguments | Should -Contain '-NoProfile'
+            ($arguments -join ' ') | Should -Not -Match 'FromBase64String|Invoke-Expression'
         }
     }
 }
@@ -354,8 +409,8 @@ Describe 'Error handling' {
     }
 
     It 'rejects an ordinary account passed as -Identity' {
-        { New-LocalPSSession -Identity '.\PSLocalSessionNoSuchAccount12345' -NoProfile } |
-            Should -Throw -ExpectedMessage '*not a built-in passwordless account*'
+        { New-LocalPSSession -Identity 'S-1-5-21-1-2-3-500' -NoProfile } |
+            Should -Throw -ExpectedMessage '*not a built-in or virtual passwordless account*'
     }
 
     It 'requires an elevated caller for a built-in identity' {
@@ -366,6 +421,16 @@ Describe 'Error handling' {
 
         { New-LocalPSSession -Identity 'NT AUTHORITY\SYSTEM' -NoProfile } |
             Should -Throw -ExpectedMessage '*require an elevated caller*'
+    }
+
+    It 'requires an elevated caller for a virtual identity' {
+        if (Test-PSLocalSessionTestHostElevated) {
+            Set-ItResult -Skipped -Because 'the test host is already elevated'
+            return
+        }
+
+        { New-LocalPSSession -Identity 'S-1-5-82-1-2-3-4' -NoProfile } |
+            Should -Throw -ExpectedMessage '*Virtual account sessions require an elevated caller*'
     }
 
     It 'rejects a missing PowerShell path' {
@@ -423,6 +488,75 @@ Describe 'Built-in service account sessions' -Tag 'ServiceAccount' {
             $info.Sid | Should -Be $Sid
             $info.ProcessId | Should -Be $targetPid
             $info.TempWritable | Should -BeTrue -Because "the target's TEMP is '$($info.Temp)'"
+        }
+        finally {
+            if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }
+            if ($targetPid) {
+                [void](Wait-PSLocalSessionProcessExit -ProcessId $targetPid -TimeoutSeconds 30)
+                Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+Describe 'Virtual account session' -Tag 'VirtualAccount' {
+    It 'runs the target as IIS APPPOOL\DefaultAppPool' {
+        if (-not (Test-PSLocalSessionTestHostElevated)) {
+            Set-ItResult -Skipped -Because 'virtual account sessions require an elevated caller'
+            return
+        }
+
+        $identity = 'IIS APPPOOL\DefaultAppPool'
+        $expectedSid = $null
+        try {
+            $expectedSid = ([System.Security.Principal.NTAccount]::new($identity)).
+                Translate([System.Security.Principal.SecurityIdentifier])
+        }
+        catch {
+            Set-ItResult -Skipped -Because 'IIS APPPOOL\DefaultAppPool is not available'
+            return
+        }
+
+        $session = $null
+        $targetPid = 0
+        try {
+            $session = New-LocalPSSession -Identity $identity -NoProfile -StartupTimeoutSeconds 60
+            $targetPid = [int]$session.LocalPSSessionProcessId
+
+            $session.LocalPSSessionUserName | Should -Be $identity
+            $session.LocalPSSessionLaunchMethod | Should -Be 'VirtualLogon'
+            $session.LocalPSSessionRunLevel | Should -BeIn @('Highest', 'Limited')
+
+            $info = Invoke-Command -Session $session -ScriptBlock {
+                $current = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+                $tempDirectory = [System.IO.Path]::GetTempPath()
+                $probe = Join-Path $tempDirectory (
+                    'PSLocalSession-probe-{0}.txt' -f [guid]::NewGuid().ToString('N'))
+                try {
+                    'probe' | Set-Content -LiteralPath $probe -ErrorAction Stop
+                    $tempWritable = (Get-Content -LiteralPath $probe -Raw).Trim() -eq 'probe'
+                }
+                finally {
+                    Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+                }
+
+                [pscustomobject]@{
+                    UserName     = $current.Name
+                    Sid          = $current.User.Value
+                    ProcessId    = $PID
+                    Temp         = $tempDirectory
+                    TempWritable = $tempWritable
+                    UserProfile  = $env:USERPROFILE
+                    LocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
+                }
+            }
+
+            $info.UserName | Should -Be $identity
+            $info.Sid | Should -Be $expectedSid.Value
+            $info.ProcessId | Should -Be $targetPid
+            $info.TempWritable | Should -BeTrue -Because "the target's TEMP is '$($info.Temp)'"
+            $info.LocalAppData | Should -Not -Match '\\systemprofile\\'
+            $info.UserProfile | Should -Not -Match '\\systemprofile$'
         }
         finally {
             if ($session) { Remove-PSSession -Session $session -ErrorAction SilentlyContinue }

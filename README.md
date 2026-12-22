@@ -1,8 +1,8 @@
 # PSLocalSession
 
 `New-LocalPSSession` is a "su" for PowerShell: it starts `pwsh.exe` or `powershell.exe`
-as another local account, connects a runspace to it over a local named pipe, and returns a
-normal `PSSession`.
+as another local account, built-in service account, or Windows virtual account, connects
+a runspace to it over a local named pipe, and returns a normal `PSSession`.
 
 ```powershell
 $cred = Get-Credential 'CONTOSO\alice'
@@ -13,12 +13,17 @@ Enter-PSSession -Session $session
 Remove-PSSession -Session $session
 ```
 
-Built-in passwordless accounts use `-Identity` from an elevated PowerShell:
+Built-in passwordless service accounts and Windows virtual accounts use `-Identity` from
+an elevated PowerShell:
 
 ```powershell
 $system = New-LocalPSSession -Identity 'NT AUTHORITY\SYSTEM' -NoProfile
 Invoke-Command -Session $system -ScriptBlock { whoami }
 Remove-PSSession -Session $system
+
+$pool = New-LocalPSSession -Identity 'IIS APPPOOL\DefaultAppPool' -NoProfile
+Invoke-Command -Session $pool -ScriptBlock { whoami; $env:USERPROFILE }
+Remove-PSSession -Session $pool
 ```
 
 The returned object is a real `PSSession` (`Transport = NamedPipe` on 7.1+; 5.1 has no
@@ -33,21 +38,34 @@ with `Remove-PSSession`.
   target executable. PowerShell 7.0/6.2 are not supported.
 - For `-Credential`, a target account with a password. The user name can be
   `DOMAIN\user`, `MACHINE\user`, a UPN, or `.\user` to force a local account.
-- For `-Identity`, one of the built-in passwordless service accounts:
-  `NT AUTHORITY\SYSTEM`, `NT AUTHORITY\LOCAL SERVICE`, or
-  `NT AUTHORITY\NETWORK SERVICE`. `-Identity` always requires an elevated caller (or
-  `LocalSystem`). gMSAs, `NT SERVICE\*`, `NT TASK\*`, and Windows virtual accounts such
-  as `IIS APPPOOL\*` are not supported.
-- The target must be able to read and execute the chosen `pwsh.exe`/`powershell.exe`.
+- For `-Identity`, a passwordless account:
+  - a built-in service account: `NT AUTHORITY\SYSTEM`, `NT AUTHORITY\LOCAL SERVICE`, or
+    `NT AUTHORITY\NETWORK SERVICE`; or
+  - a Windows virtual account in the VIRTUAL-provider SID band (base RID 81..111 except
+    87), such as `IIS APPPOOL\<pool>`, `NT VIRTUAL MACHINE\*`, `Window Manager\*`, or
+    `Font Driver Host\*`. Pass virtual accounts by name; `LogonUserExW` takes the split
+    `DOMAIN\name` form, not a raw SID.
+
+  `-Identity` always requires an elevated caller (or `LocalSystem`). gMSAs, `NT SERVICE\*`,
+  and `NT TASK\*` are not supported.
+- The target must be able to read and execute the chosen `pwsh.exe`/`powershell.exe`. For
+  a virtual account, the SYSTEM launcher also runs that executable.
 - For a different target account, the target must be able to read the module's
   `PSLocalSession.Bootstrap.ps1` and pipe-server `.cs` files. A module under the caller's
   profile is staged directly; for other paths the module checks the target's effective
   read/traverse rights with `GetEffectiveRightsFromAclW`. If needed, it copies those static
-  files to `%ProgramData%\PSLocalSession-<guid>\` with a caller/target-only DACL.
+  files to `%ProgramData%\PSLocalSession-<guid>\` with a caller/target-only DACL. Virtual
+  launches always stage a copy that also includes the static launcher and C# helper and
+  grants `LocalSystem` read/execute access.
 - Logon rights depend on the launch path:
-  - **`-Identity`** starts the target through a temporary scheduled task with a
+  - **Built-in `-Identity`** starts the target through a temporary scheduled task with a
     *service-account* logon (`ServiceAccount`). No password is stored. The caller must be
     elevated or `LocalSystem`.
+  - **Virtual `-Identity`** runs a temporary SYSTEM task that logs the virtual account on
+    with `LogonUserExW` (`LOGON32_PROVIDER_VIRTUAL`). It requests a *service* logon and
+    falls back to a *batch* logon if the service right is denied (1385). The account needs
+    **Log on as a service** or **Log on as a batch job**. A newly created or never-run IIS
+    application pool may not have either right until IIS starts it or you grant one.
   - **Elevated caller with `-Credential`** starts the target through a temporary scheduled
     task, which is a *batch* logon. The account needs **Log on as a batch job**.
   - **Non-elevated caller with `-Credential`** uses `CreateProcessWithLogonW`, which is an
@@ -62,7 +80,7 @@ using a password or a second account.
 | Parameter | Meaning |
 |---|---|
 | `-Credential` | Account with a password to run the target session as. |
-| `-Identity` | Built-in passwordless account: `NT AUTHORITY\SYSTEM`, `NT AUTHORITY\LOCAL SERVICE`, or `NT AUTHORITY\NETWORK SERVICE`. Requires an elevated caller or `LocalSystem`. |
+| `-Identity` | Passwordless account: built-in `NT AUTHORITY\SYSTEM`, `NT AUTHORITY\LOCAL SERVICE`, or `NT AUTHORITY\NETWORK SERVICE`; or a Windows virtual account by name, such as `IIS APPPOOL\<pool>`. Requires an elevated caller or `LocalSystem`. |
 | `-CurrentUser` | Run as the current user instead of a supplied credential. |
 | `-Name` | Friendly name for the returned `PSSession`. |
 | `-NoProfile` | Start the target with `-NoProfile`. |
@@ -77,26 +95,37 @@ The returned session also carries diagnostic note properties:
 - `LocalPSSessionConnectionMode` (`Custom` or `Default`)
 - `LocalPSSessionPipeName` (the custom pipe name, or `<default IPC pipe>`)
 - `LocalPSSessionRunLevel` (`Highest`, `Limited`, or `Inherited`)
-- `LocalPSSessionLaunchMethod` (`CurrentUser`, `CreateProcessWithLogon`, or `ScheduledTask`)
+- `LocalPSSessionLaunchMethod` (`CurrentUser`, `CreateProcessWithLogon`, `ScheduledTask`, or `VirtualLogon`)
 
 ## How it works
 
 1. The caller creates a short-lived control pipe with an explicit DACL for the caller and
-   target. In 7.1+ custom-pipe mode it also chooses a random session-pipe name.
+   target. A virtual-account launch also includes `LocalSystem`, because the SYSTEM
+   launcher uses this pipe to report a failure before the target exists. In 7.1+
+   custom-pipe mode the caller also chooses a random session-pipe name.
 2. If the target is another user, the caller stages a copy when the module is under its
    profile; otherwise it checks whether the target SID can read and traverse the module's
-   bootstrap files. If needed, it copies the static script and C# pipe helpers to a unique
-   directory under `%ProgramData%` with a caller/target-only DACL.
+   bootstrap files. If needed, it copies the static scripts and C# helpers to a unique
+   directory under `%ProgramData%`. A virtual launch always stages: the copy is readable
+   by the caller, the target, and `LocalSystem` (the SYSTEM launcher).
 3. A target `pwsh.exe` (7.1+) or `powershell.exe` (5.1) is started:
    - directly for `-CurrentUser`;
-   - through a temporary scheduled task for `-Identity` (service-account logon, no stored
-     password), or for an elevated caller with `-Credential` (batch logon), using
-     `Highest` by default and falling back to `Limited` if the caller cannot create a
-     highest-privilege task;
-   - through `CreateProcessWithLogonW` for a non-elevated caller (interactive logon).
+   - through a temporary scheduled task with a service-account principal for built-in
+     `-Identity` (no stored password), or with a batch logon for an elevated caller with
+     `-Credential`, using `Highest` by default and falling back to `Limited` if the caller
+     cannot create a highest-privilege task;
+   - through `CreateProcessWithLogonW` for a non-elevated caller (interactive logon);
+   - for a virtual `-Identity`, a temporary SYSTEM task runs the static
+     `PSLocalSession.VirtualLauncher.ps1` (and `PSLocalSession.VirtualLaunch.cs`). The
+     launcher logs the virtual account on with `LogonUserExW` using the split
+     `DOMAIN\name` form and `LOGON32_PROVIDER_VIRTUAL` (service logon, falling back to
+     batch if 1385), loads the account profile with `LoadUserProfileW`, builds its
+     environment block, starts the target with `CreateProcessAsUserW`, and waits for it.
+     It keeps the profile loaded while the target runs. The launcher task is registered
+     with `Highest` by default and the same `Limited` fallback.
 
-   The command line contains `-File <bootstrap.ps1>` and the per-session arguments, never
-   the script itself.
+   The command line contains `-File <bootstrap.ps1>` or `-File <VirtualLauncher.ps1>` and
+   the per-session arguments, never the script body.
 4. The target runs the static bootstrap:
    - it selects the 5.1 or 7.1+ `.cs` pipe helper at runtime;
    - 7.1+ with a 7.1+ caller creates a custom session pipe with the explicit DACL and
@@ -109,19 +138,25 @@ The returned session also carries diagnostic note properties:
    for `Custom`, the process-id constructor for `Default`. It creates the remote runspace
    with the caller host and a default type table, then wraps it in a `PSSession` using the
    public `PSSession.Create` on 7.3+, or the internal-constructor fallback on 5.1/7.1/7.2.
-7. The temporary bootstrap copy is removed. When the `PSSession` is removed, or the
-   calling PowerShell process exits, the pipe disconnects and the target process exits by
-   itself.
+7. The temporary staging copy is removed after the target reports readiness. When the
+   `PSSession` is removed, or the calling PowerShell process exits, the pipe disconnects
+   and the target process exits by itself; for a virtual account the SYSTEM launcher then
+   sees the target exit, unloads the profile, and exits. If startup fails after the
+   virtual target was created, stopping the launcher closes its kill-on-close job and
+   terminates the target.
 
 ### Token elevation
 
 - `-CurrentUser` inherits the caller's token exactly: an elevated caller gives an elevated
   target, and a non-elevated caller gives a limited target.
-- `-Identity` always uses the scheduled-task path with a `ServiceAccount` principal. It
-  requires an elevated caller or `LocalSystem`; a non-elevated caller is rejected before
-  any process is started. The built-in account's own service token is used, and no
-  password is stored. The task uses `Highest` by default with the same `Limited` fallback
-  as the `-Credential` scheduled-task path.
+- `-Identity` requires an elevated caller or `LocalSystem`; a non-elevated caller is
+  rejected before any pipe or process is started.
+  - Built-in service accounts use a temporary task with a `ServiceAccount` principal. The
+    built-in account's own service token is used, and no password is stored.
+  - Virtual accounts use a temporary SYSTEM task as a launcher. Only SYSTEM holds
+    `SeTcbPrivilege`, which `LogonUserExW` with `LOGON32_PROVIDER_VIRTUAL` requires. The
+    target process runs with the token returned by that logon (not the caller's or
+    SYSTEM's token). The task uses `Highest` by default with the same `Limited` fallback.
 - `-Credential` with an elevated caller or `LocalSystem` uses the scheduled-task path. The
   task is registered with `Highest` by default; if the caller is not allowed to create a
   highest-privilege task, it falls back to `Limited`. Use `-RunLevel Limited` to request
@@ -157,18 +192,22 @@ Windows PowerShell 5.1 and PowerShell 7.1+.
 
 ## Security notes
 
-- The control and session pipes are local-only. Their DACLs contain only the target
-  account and the caller. In the 5.1/default mode the target's default IPC server is
-  replaced with an ACL-adjusted clone; the original inherited server is disposed. No
-  network listener is created.
-- The bootstrap is a static script and plain C# files shipped with the module, executed by
-  path. When a target-readable copy is needed, the staging directory has a caller/target
-  DACL and is removed after the target starts. Other users cannot read or modify it.
+- The control and session pipes are local-only. The session pipe's DACL contains only
+  the target account and the caller. For a virtual-account launch, the short-lived
+  control pipe also contains `LocalSystem` so the SYSTEM launcher can report a logon or
+  process-creation failure before the target exists. In the 5.1/default mode the target's
+  default IPC server is replaced with an ACL-adjusted clone; the original inherited
+  server is disposed. No network listener is created.
+- The bootstrap, virtual launcher, and plain C# files are static files shipped with the
+  module, executed by path. When a target-readable copy is needed, the staging directory
+  has a caller/target DACL (plus `LocalSystem` read/execute for a virtual launch) and is
+  removed after the target starts. Other users cannot read or modify it.
 - The non-elevated path never puts the password on a command line; `ProcessStartInfo`
   carries it as a `SecureString`.
-- `-Identity` stores no password. Task Scheduler registers a `ServiceAccount` principal,
-  starts the target, and the task definition is unregistered as soon as the target
-  reports readiness, just like the `-Credential` scheduled-task path.
+- `-Identity` stores no password. Built-in accounts use a `ServiceAccount` task
+  principal; virtual accounts use a SYSTEM launcher that logs the account on with
+  `LogonUserExW` and stores no secret. The task definition is unregistered as soon as the
+  target reports readiness (for a virtual launch, after the PSSession pipe is open).
 - The `-Credential` scheduled-task path must give Task Scheduler a plaintext password for
   the duration of task registration. The task is unregistered as soon as the target
   process reports readiness, and stale `session-*` tasks older than ten minutes are swept
@@ -182,9 +221,17 @@ Windows PowerShell 5.1 and PowerShell 7.1+.
 
 - Windows only; Windows PowerShell 5.1 or PowerShell 7.1+. PowerShell 7.0/6.2 are not
   supported; see `docs/compatibility.md`.
-- Built-in `SYSTEM`, `LOCAL SERVICE`, and `NETWORK SERVICE` are supported through
-  `-Identity`. gMSAs, `NT SERVICE\*`, `NT TASK\*`, and virtual accounts such as
-  `IIS APPPOOL\*` are not supported yet.
+- Built-in `SYSTEM`, `LOCAL SERVICE`, and `NETWORK SERVICE`, and Windows virtual accounts
+  such as `IIS APPPOOL\<pool>`, are supported through `-Identity`. gMSAs, `NT SERVICE\*`,
+  and `NT TASK\*` are not supported yet.
+- Virtual accounts must be given by name (`IIS APPPOOL\<pool>`). A raw virtual SID is
+  classified as virtual but rejected before launch because the VIRTUAL logon provider
+  takes the split `DOMAIN\name` form.
+- A virtual account needs `SeServiceLogonRight` or `SeBatchLogonRight`. A newly created or
+  never-run IIS application pool may not have either until IIS starts it or you grant one.
+  The SYSTEM launcher loads (creating when absent) and unloads the account's profile; the
+  target must also be able to read and execute the chosen PowerShell executable, as must
+  the SYSTEM launcher.
 - `-Identity` requires an elevated caller or `LocalSystem`; there is no non-elevated
   fallback for a passwordless account.
 - A non-elevated, non-interactive caller cannot silently obtain a full administrator token
@@ -218,17 +265,20 @@ The suite covers:
 - current-user sessions end to end (real process, real pipe, real PSSession);
 - a Windows PowerShell 5.1 target through the default IPC pipe clone;
 - concurrent sessions and process cleanup;
-- built-in identity resolution and `ServiceAccount` task principals;
+- passwordless identity resolution, including the virtual-account SID band, built-in and
+  virtual service-account task principals, and launcher arguments;
 - the scheduled-task plumbing, including static bootstrap-file delivery;
-- end-to-end sessions for `SYSTEM`, `LOCAL SERVICE`, and `NETWORK SERVICE` when the test
-  host is elevated;
+- end-to-end sessions for `SYSTEM`, `LOCAL SERVICE`, and `NETWORK SERVICE`, and for
+  `IIS APPPOOL\DefaultAppPool`, when the test host is elevated (the virtual test also
+  requires that IIS app pool to exist);
 - basic error cases.
 
 The scheduled-task test needs an interactive logged-on session and permission to
-register a task for the current user. On a headless agent, exclude the `ScheduledTask`
-tag. The suite requires Pester 6 installed for the host; the inbox Windows PowerShell
-Pester 3.4 is not enough. Use the manual 5.1 script below when testing from Windows
-PowerShell 5.1 without Pester 6.
+register a task for the current user. The elevated tests are tagged `ServiceAccount` and
+`VirtualAccount` and skip themselves when the host is not elevated. On a headless agent,
+exclude `ScheduledTask`, `ServiceAccount`, and `VirtualAccount`. The suite requires Pester
+6 installed for the host; the inbox Windows PowerShell Pester 3.4 is not enough. Use the
+manual 5.1 script below when testing from Windows PowerShell 5.1 without Pester 6.
 
 The automated suite does not cover a *different* account's password on either the 5.1 or
 7.1+ path. Run the appropriate manual scripts in both elevated and non-elevated PowerShell
@@ -239,6 +289,8 @@ windows:
 ./tools/Test-LocalPSSessionAnotherUser.ps1
 # Run from an elevated PowerShell; tests all three built-in accounts.
 ./tools/Test-BuiltInServiceAccounts.ps1
+# Run from an elevated PowerShell; virtual account (default IIS APPPOOL\DefaultAppPool).
+./tools/Test-VirtualAccountSession.ps1
 ```
 
 ### Verification notes
@@ -275,9 +327,21 @@ windows:
   removed. The 7.1+ caller/target and `LocalSystem` pairs used `Custom`; any pair involving
   a 5.1 caller or target used `Default`. An explicit `-RunLevel Limited` session as SYSTEM
   also reported `Limited`.
-- The elevated full Pester suite passed 33 tests with 0 failures and 1 deliberate skip
-  (the non-elevated-only rejection test). The non-elevated full suite passed 31 tests with
-  the three built-in end-to-end tests skipped.
+- On 2026-12-22, virtual-account sessions were exercised end to end with
+  `IIS APPPOOL\DefaultAppPool` from an elevated 7.6.11 caller against 7.6.11 and Windows
+  PowerShell 5.1 targets, from a Windows PowerShell 5.1 caller against 5.1 and 7.6.11
+  targets, and from a `LocalSystem` caller against a 7.6.11 target. The target reported
+  the DefaultAppPool SID, `VirtualLogon` launch, a writable TEMP under its own profile,
+  and exited when the session was removed. The 7.1+ `DefaultAppPool` test used `Custom`;
+  any pair involving 5.1 used `Default`. An explicit `-RunLevel Limited` 7.6.11->5.1
+  session reported `Limited`.
+- The elevated full Pester suite passed 38 tests with 0 failures and 2 deliberate skips
+  (the non-elevated-only rejection tests). The non-elevated full suite passed 36 tests
+  with the four elevated-only end-to-end built-in/virtual tests skipped.
+- An attempt against a freshly created, never-run scratch application pool failed with
+  the expected 1385 error because IIS had not yet granted that identity a service or
+  batch logon right; the launcher's message names the missing rights. The scratch pool
+  and profile were removed afterwards.
 
 ## Layout
 
@@ -286,6 +350,8 @@ LICENSE                             MIT license
 PSLocalSession.psd1                 module manifest
 PSLocalSession.psm1                 module implementation
 PSLocalSession.Bootstrap.ps1        target-side bootstrap
+PSLocalSession.VirtualLauncher.ps1  SYSTEM worker for virtual-account launches
+PSLocalSession.VirtualLaunch.cs     virtual-account logon/profile/process helper
 PSLocalSession.PipeServer.Core.cs   7.1+ pipe helper
 PSLocalSession.PipeServer.Desktop.cs 5.1 pipe helper
 PSLocalSession.AccessCheck.cs       caller-side effective-rights check
@@ -293,6 +359,7 @@ tests/PSLocalSession.Tests.ps1      Pester 6 suite
 tools/Test-PowerShell51.ps1         manual 5.1 caller/target check
 tools/Test-LocalPSSessionAnotherUser.ps1
 tools/Test-BuiltInServiceAccounts.ps1  manual elevated built-in account check
+tools/Test-VirtualAccountSession.ps1   manual elevated virtual account check
 ```
 
 ## Author and license

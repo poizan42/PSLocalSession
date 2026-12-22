@@ -12,9 +12,10 @@ accept:
 PowerShell 7.0 and 6.2 remain unsupported; see [If support is extended
 further](#if-support-is-extended-further).
 
-The caller and target do not have to be the same edition or version. The static bootstrap
-and both C# helper files ship with the module. The target selects the helper at runtime,
-and selects the connection mode from its own edition plus the caller-edition argument.
+The caller and target do not have to be the same edition or version. The static bootstrap,
+virtual-account launcher, and C# helper files ship with the module. The target selects the
+pipe helper at runtime, and selects the connection mode from its own edition plus the
+caller-edition argument.
 
 ## Measured behaviour
 
@@ -74,6 +75,27 @@ the `Highest` run level, and a writable TEMP. An explicit `-RunLevel Limited` se
 SYSTEM also reported `Limited`. The 7.1+ caller/target and `LocalSystem` pairs used
 `Custom`; any pair involving a 5.1 caller or target used `Default`. The elevated Pester
 suite passed 33 tests with 1 deliberate non-elevated-only skip.
+
+Windows virtual accounts (for example `IIS APPPOOL\DefaultAppPool`) are launched by a
+temporary SYSTEM task running the static `PSLocalSession.VirtualLauncher.ps1` and
+`PSLocalSession.VirtualLaunch.cs` helper. On 2026-12-22, virtual sessions were exercised
+for `IIS APPPOOL\DefaultAppPool` from an elevated 7.6.11 caller against 7.6.11 and 5.1
+targets, from a 5.1 caller against 5.1 and 7.6.11 targets, and from a `LocalSystem` caller
+against a 7.6.11 target. The target reported the pool SID, `VirtualLogon` launch, its own
+profile/TEMP (writable), and exited on session removal. `-RunLevel Limited` reported
+`Limited`; 7.1+ caller/target and `LocalSystem` used `Custom`, and pairs involving 5.1
+used `Default`. The elevated Pester suite passed 38 tests with 2 deliberate
+non-elevated-only skips; the non-elevated suite passed 36 with the four elevated-only
+end-to-end tests skipped.
+
+The virtual helper uses the public `LogonUserExW` with `LOGON32_PROVIDER_VIRTUAL` and the
+split `DOMAIN\name` form (for example domain `IIS APPPOOL`, user `DefaultAppPool`), request
+service logon (type 5) then batch logon (type 4) on 1385, loads the profile with
+`LoadUserProfileW`, and starts the target with `CreateProcessAsUserW` and a
+`CreateEnvironmentBlock` environment. `LogonUserExExW` is not needed. A freshly created,
+never-run scratch app pool failed with the expected 1385 error because IIS had not granted
+it a service/batch logon right; the helper's message names the missing rights. The scratch
+pool and profile were removed afterwards.
 
 ## Connection modes
 
@@ -141,13 +163,18 @@ but swaps the 7.1+ `<Stream>k__BackingField`.
   deprecated in favor of the Authz API, but it evaluates a DACL for a SID without a token,
   which is enough for the conservative "can the target read this?" check. Any failure or
   ambiguity falls back to staging a copy.
+- Virtual-account launch uses the standard `LogonUserExW` (with
+  `LOGON32_PROVIDER_VIRTUAL`), `LoadUserProfileW`, `CreateEnvironmentBlock`,
+  `CreateProcessAsUserW`, and a kill-on-close job object. `LogonUserExExW` is not used: the
+  reference and probe measured `LogonUserExW` equivalent for the virtual provider.
 
 ## Bootstrap delivery
 
-The static `PSLocalSession.Bootstrap.ps1` script and the two plain C# pipe helpers ship as
-module files. Every launch path uses the same delivery mechanism: the target command line
-contains `-ExecutionPolicy Bypass -File <bootstrap.ps1>` plus the per-session parameters,
-never the script text:
+The static `PSLocalSession.Bootstrap.ps1`, `PSLocalSession.VirtualLauncher.ps1`, and their
+plain C# helper files ship as module files. Every launch path uses the same delivery
+mechanism: the target or launcher command line contains
+`-ExecutionPolicy Bypass -File <script.ps1>` plus the per-session parameters, never the
+script text:
 
 ```text
 -File C:\...\PSLocalSession.Bootstrap.ps1
@@ -158,30 +185,40 @@ never the script text:
 -CallerIsDesktop 0|1
 ```
 
-For `-CurrentUser`, the script is loaded from the module directory. For `-Credential` or
-`-Identity`, a module under the caller profile is staged directly. For other locations, the
-caller checks the target SID's effective read access to the bootstrap and helper files, and
-traverse access to their parent directories, using `GetEffectiveRightsFromAclW`. This does
-not require a token for the target account. If the check fails for any reason (including an
-unreachable domain group or an inherited deny ACE), the module treats it as no access and
-stages a copy under `%ProgramData%\PSLocalSession-<guid>` with a caller/target-only DACL.
-The caller uses the module path when the target can read it, and removes any staged copy
-after the target reports readiness.
+For `-CurrentUser`, the bootstrap is loaded from the module directory. For `-Credential` or
+built-in `-Identity`, a module under the caller profile is staged directly. For other
+locations, the caller checks the target SID's effective read access to the bootstrap and
+pipe-helper files, and traverse access to their parent directories, using
+`GetEffectiveRightsFromAclW`. This does not require a token for the target account. If the
+check fails for any reason (including an unreachable domain group or an inherited deny
+ACE), the module treats it as no access and stages a copy under
+`%ProgramData%\PSLocalSession-<guid>` with a caller/target-only DACL. Virtual-account
+launches always stage a copy, including the launcher script and `VirtualLaunch.cs`, with a
+caller/target/`LocalSystem` DACL (the SYSTEM launcher reads the launcher and C# while the
+virtual target reads the bootstrap). The virtual-launch control pipe also includes
+`LocalSystem`, so the launcher can report a logon or CreateProcessAsUser failure before the
+target exists; session pipes remain target/caller only. The caller uses the module path
+when the target can read it, and removes any staged copy after the target reports
+readiness.
 
 This keeps the command line under `CreateProcessWithLogonW`'s 1024-character limit and well
 under Task Scheduler's action-argument limit (`0x800700CE`). It also gives antivirus
-software a static script and C# files on disk to inspect, and allows the bootstrap to be
-code-signed later. No script, base64 blob, or reader stub is placed on the command line or
-executed from a pipe.
+software static scripts and C# files on disk to inspect, and allows them to be code-signed
+later. No script, base64 blob, or reader stub is placed on the command line or executed
+from a pipe.
 
 ## Elevation and run level
 
 - `-CurrentUser` inherits the caller token. An elevated caller gives an elevated target; a
   non-elevated caller gives a limited target.
-- `-Identity` always uses Task Scheduler with a `ServiceAccount` principal and no stored
-  password. It requires an elevated caller or `LocalSystem`; a non-elevated caller is
-  rejected before a pipe or process is created. The default requested run level is
-  `Highest`, with the same `Limited` fallback as the `-Credential` scheduled-task path.
+- `-Identity` requires an elevated caller or `LocalSystem`; a non-elevated caller is
+  rejected before a pipe or process is created. Built-in accounts use a temporary task
+  with a `ServiceAccount` principal and no stored password. Virtual accounts use a
+  temporary task with a `ServiceAccount` principal for `LocalSystem`; the SYSTEM launcher
+  holds `SeTcbPrivilege` and calls `LogonUserExW` with `LOGON32_PROVIDER_VIRTUAL` to obtain
+  the virtual account's token, then `LoadUserProfileW` and `CreateProcessAsUserW`. Both
+  paths use `Highest` by default with the same `Limited` fallback as the `-Credential`
+  scheduled-task path.
 - An elevated caller or `LocalSystem` with `-Credential` uses Task Scheduler. The default
   requested run level is `Highest`; if task registration is denied, the module retries with
   `Limited`. `-RunLevel Limited` forces the limited level.
@@ -204,7 +241,8 @@ executed from a pipe.
 2. Other Windows PowerShell 5.1 configurations - Constrained Language Mode, AppLocker/WDAC,
    or a read-only target TEMP can block the in-process `Add-Type`; the module currently
    requires the target to compile the helper.
-3. gMSAs, `NT SERVICE\*`, `NT TASK\*`, and Windows virtual accounts (`IIS APPPOOL\*`, ...)
-   need their own launch designs. gMSAs use a `Password` task principal with no password;
-   `NT SERVICE`/`NT TASK` are reached by the service/task that owns them; other virtual
-   accounts need a SYSTEM worker and `LogonUserExW` with `LOGON32_PROVIDER_VIRTUAL`.
+3. gMSAs, `NT SERVICE\*`, and `NT TASK\*` still need their own launch designs. gMSAs use
+   a `Password` task principal with no password; `NT SERVICE`/`NT TASK` are reached by the
+   service/task that owns them. `NT SERVICE` (base RID 80) and `NT TASK` (base RID 87) are
+   deliberately excluded from the virtual-logon band; raw virtual SIDs are classified but
+   rejected before launch because `LogonUserExW` takes the split `DOMAIN\name` form.
