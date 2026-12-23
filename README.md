@@ -222,8 +222,9 @@ Windows PowerShell 5.1 and PowerShell 7.1+.
 - Windows only; Windows PowerShell 5.1 or PowerShell 7.1+. PowerShell 7.0/6.2 are not
   supported; see `docs/compatibility.md`.
 - Built-in `SYSTEM`, `LOCAL SERVICE`, and `NETWORK SERVICE`, and Windows virtual accounts
-  such as `IIS APPPOOL\<pool>`, are supported through `-Identity`. gMSAs, `NT SERVICE\*`,
-  and `NT TASK\*` are not supported yet.
+  such as `IIS APPPOOL\<pool>`, are supported through `-Identity`. gMSAs and `NT SERVICE\*`
+  are not supported yet. `NT TASK\*` is not a user account identity; it is a task-scoped
+  group SID added to the owning task's process token and is rejected by `-Identity`.
 - Virtual accounts must be given by name (`IIS APPPOOL\<pool>`). A raw virtual SID is
   classified as virtual but rejected before launch because the VIRTUAL logon provider
   takes the split `DOMAIN\name` form.

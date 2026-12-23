@@ -241,13 +241,16 @@ from a pipe.
 2. Other Windows PowerShell 5.1 configurations - Constrained Language Mode, AppLocker/WDAC,
    or a read-only target TEMP can block the in-process `Add-Type`; the module currently
    requires the target to compile the helper.
-3. gMSAs, `NT SERVICE\*`, and `NT TASK\*` still need their own designs. gMSAs use a
-   `Password` task principal with no password. `NT SERVICE` (base RID 80) is reached by the
-   service that owns it. `NT TASK` (base RID 87) is not a passwordless user account at all:
-   it is a task-scoped group SID derived from the scheduled task's full path and added to
-   that task's process token. Task registration rejects it as a principal, and the module's
-   SYSTEM launcher is not the Schedule service even though LSASS reserves RID 87 virtual
-   logons to that service; supporting it would require a separate task-scoped group/ACL
-   feature, not widening the virtual-logon band. Both RIDs stay excluded from the
-   virtual-logon band; raw virtual SIDs in the remaining band are classified but rejected
-   before launch because `LogonUserExW` takes the split `DOMAIN\name` form.
+3. gMSAs and `NT SERVICE\*` still need their own launch designs. gMSAs use a `Password`
+   task principal with no password. `NT SERVICE` (base RID 80) is reached by the service
+   that owns it. RID 80 stays excluded from the virtual-logon band; raw virtual SIDs in the
+   remaining band are classified but rejected before launch because `LogonUserExW` takes
+   the split `DOMAIN\name` form.
+
+`NT TASK\*` (base RID 87) is not on this list: there is no account launch path to add. It
+is a task-scoped group SID derived from the scheduled task's full path and added to that
+task's process token, not a passwordless user account. Task registration rejects it as a
+principal, and the module's SYSTEM launcher is not the Schedule service even though LSASS
+reserves RID 87 virtual logons to that service. It stays rejected by `-Identity` and
+excluded from the virtual-logon band. Task-specific ACL support would be a separate
+feature, not virtual-account support.
