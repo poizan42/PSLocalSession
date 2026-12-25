@@ -412,42 +412,64 @@ function Test-PSLocalSessionPathUnderProfile {
 }
 
 function Test-PSLocalSessionTargetCanRead {
-    <# .SYNOPSIS Whether the target can read the module bootstrap and pipe helpers. #>
+    <# .SYNOPSIS Whether the target and optional SYSTEM launcher can read module files. #>
     [OutputType([bool])]
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$BootstrapScriptPath,
-        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid
+        [Parameter(Mandatory)][System.Security.Principal.SecurityIdentifier]$TargetSid,
+        [string]$LauncherScriptPath,
+        [System.Security.Principal.SecurityIdentifier]$LauncherSid
     )
 
     $moduleDirectory = Split-Path -Parent $BootstrapScriptPath
-    $files = @($BootstrapScriptPath)
-    foreach ($name in 'PSLocalSession.PipeServer.Core.cs',
-                      'PSLocalSession.PipeServer.Desktop.cs') {
-        $files += Join-Path $moduleDirectory $name
+    $checks = @(
+        @{
+            Sid   = $TargetSid
+            Files = @(
+                $BootstrapScriptPath
+                (Join-Path $moduleDirectory 'PSLocalSession.PipeServer.Core.cs')
+                (Join-Path $moduleDirectory 'PSLocalSession.PipeServer.Desktop.cs')
+            )
+        }
+    )
+    if ($LauncherScriptPath -or $LauncherSid) {
+        if (-not ($LauncherScriptPath -and $LauncherSid)) {
+            throw 'LauncherScriptPath and LauncherSid must be supplied together.'
+        }
+        $launcherDirectory = Split-Path -Parent $LauncherScriptPath
+        $checks += @{
+            Sid   = $LauncherSid
+            Files = @(
+                $LauncherScriptPath
+                (Join-Path $launcherDirectory 'PSLocalSession.VirtualLaunch.cs')
+            )
+        }
     }
 
-    # FILE_READ_DATA | FILE_READ_ATTRIBUTES, then FILE_TRAVERSE | FILE_READ_ATTRIBUTES
-    # on every parent directory. All files share the same parent chain.
-    $checkedDirectories = @{}
-    foreach ($file in $files) {
-        if (-not (Test-PSLocalSessionEffectiveAccess -Path $file -TargetSid $TargetSid `
-                    -RequiredMask 0x81)) {
-            return $false
-        }
-
-        $directory = Split-Path -Parent $file
-        while ($directory) {
-            if (-not $checkedDirectories.ContainsKey($directory)) {
-                if (-not (Test-PSLocalSessionEffectiveAccess -Path $directory `
-                            -TargetSid $TargetSid -RequiredMask 0xA0)) {
-                    return $false
-                }
-                $checkedDirectories[$directory] = $true
+    foreach ($check in $checks) {
+        # FILE_READ_DATA | FILE_READ_ATTRIBUTES, then FILE_TRAVERSE | FILE_READ_ATTRIBUTES
+        # on every parent directory. Each SID has its own directory cache.
+        $checkedDirectories = @{}
+        foreach ($file in $check.Files) {
+            if (-not (Test-PSLocalSessionEffectiveAccess -Path $file `
+                        -TargetSid $check.Sid -RequiredMask 0x81)) {
+                return $false
             }
-            $parent = Split-Path -Parent $directory
-            if ($parent -eq $directory) { break }
-            $directory = $parent
+
+            $directory = Split-Path -Parent $file
+            while ($directory) {
+                if (-not $checkedDirectories.ContainsKey($directory)) {
+                    if (-not (Test-PSLocalSessionEffectiveAccess -Path $directory `
+                                -TargetSid $check.Sid -RequiredMask 0xA0)) {
+                        return $false
+                    }
+                    $checkedDirectories[$directory] = $true
+                }
+                $parent = Split-Path -Parent $directory
+                if ($parent -eq $directory) { break }
+                $directory = $parent
+            }
         }
     }
     return $true
@@ -1422,15 +1444,28 @@ function New-LocalPSSession {
     $systemSid = [System.Security.Principal.SecurityIdentifier]::new(
         [System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
     if ($virtualLaunch) {
-        # The virtual account (target) and the SYSTEM launcher both read these files, and
-        # the module may live under a caller profile neither can traverse. Always stage.
-        Write-Verbose ('Virtual account launch: staging the bootstrap, launcher, and C# ' +
-            'helpers for the caller, target, and LocalSystem.')
-        $bootstrapStagingPath = Copy-PSLocalSessionBootstrapFiles `
-            -CallerSid $callerSid -TargetSid $target.Sid -LauncherSid $systemSid
-        $bootstrapScriptPath = Join-Path $bootstrapStagingPath 'PSLocalSession.Bootstrap.ps1'
-        $virtualLauncherScriptPath = Join-Path $bootstrapStagingPath `
-            'PSLocalSession.VirtualLauncher.ps1'
+        if (Test-PSLocalSessionPathUnderProfile -Path $bootstrapScriptPath) {
+            Write-Verbose 'The module is under the caller profile; staging a copy for the virtual launch.'
+            $bootstrapStagingPath = Copy-PSLocalSessionBootstrapFiles `
+                -CallerSid $callerSid -TargetSid $target.Sid -LauncherSid $systemSid
+        }
+        elseif (Test-PSLocalSessionTargetCanRead `
+                -BootstrapScriptPath $bootstrapScriptPath -TargetSid $target.Sid `
+                -LauncherScriptPath $virtualLauncherScriptPath -LauncherSid $systemSid) {
+            Write-Verbose ('The virtual target and SYSTEM launcher can read the module files; ' +
+                'using them directly.')
+        }
+        else {
+            Write-Verbose ('The virtual target or SYSTEM launcher cannot read the module files; ' +
+                'staging a copy.')
+            $bootstrapStagingPath = Copy-PSLocalSessionBootstrapFiles `
+                -CallerSid $callerSid -TargetSid $target.Sid -LauncherSid $systemSid
+        }
+        if ($bootstrapStagingPath) {
+            $bootstrapScriptPath = Join-Path $bootstrapStagingPath 'PSLocalSession.Bootstrap.ps1'
+            $virtualLauncherScriptPath = Join-Path $bootstrapStagingPath `
+                'PSLocalSession.VirtualLauncher.ps1'
+        }
     }
     elseif (-not $target.IsCurrentUser) {
         if (Test-PSLocalSessionPathUnderProfile -Path $bootstrapScriptPath) {

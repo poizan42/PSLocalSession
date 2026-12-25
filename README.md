@@ -52,10 +52,11 @@ with `Remove-PSSession`.
   a virtual account, the SYSTEM launcher also runs that executable.
 - For a different target account, the target must be able to read the module's
   `PSLocalSession.Bootstrap.ps1` and pipe-server `.cs` files. A module under the caller's
-  profile is staged directly; for other paths the module checks the target's effective
+  profile is staged immediately; for other paths the module checks the target's effective
   read/traverse rights with `GetEffectiveRightsFromAclW`. If needed, it copies those static
-  files to `%ProgramData%\PSLocalSession-<guid>\` with a caller/target-only DACL. Virtual
-  launches always stage a copy that also includes the static launcher and C# helper and
+  files to `%ProgramData%\PSLocalSession-<guid>\` with a caller/target-only DACL. For a
+  virtual launch it also checks `LocalSystem`'s read/traverse rights to the launcher script
+  and `VirtualLaunch.cs`; if either check fails, the staged copy includes those files and
   grants `LocalSystem` read/execute access.
 - Logon rights depend on the launch path:
   - **Built-in `-Identity`** starts the target through a temporary scheduled task with a
@@ -106,8 +107,10 @@ The returned session also carries diagnostic note properties:
 2. If the target is another user, the caller stages a copy when the module is under its
    profile; otherwise it checks whether the target SID can read and traverse the module's
    bootstrap files. If needed, it copies the static scripts and C# helpers to a unique
-   directory under `%ProgramData%`. A virtual launch always stages: the copy is readable
-   by the caller, the target, and `LocalSystem` (the SYSTEM launcher).
+   directory under `%ProgramData%`. For a virtual launch it checks both the virtual target
+   (bootstrap and pipe helpers) and `LocalSystem` (launcher and `VirtualLaunch.cs`); if
+   either check fails, the staged copy is readable by the caller, target, and
+   `LocalSystem`.
 3. A target `pwsh.exe` (7.1+) or `powershell.exe` (5.1) is started:
    - directly for `-CurrentUser`;
    - through a temporary scheduled task with a service-account principal for built-in

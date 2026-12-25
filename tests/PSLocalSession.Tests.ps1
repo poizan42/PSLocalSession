@@ -102,6 +102,33 @@ Describe 'Bootstrap delivery' {
             }
         }
 
+        It 'checks virtual module access for both the target and SYSTEM launcher' {
+            $targetSid = [System.Security.Principal.SecurityIdentifier]::new(
+                'S-1-5-21-1-2-3-1001')
+            $launcherSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+
+            Mock Test-PSLocalSessionEffectiveAccess { $true }
+            Test-PSLocalSessionTargetCanRead `
+                -BootstrapScriptPath $script:BootstrapScriptPath -TargetSid $targetSid `
+                -LauncherScriptPath $script:VirtualLauncherScriptPath `
+                -LauncherSid $launcherSid | Should -BeTrue
+
+            Should -Invoke Test-PSLocalSessionEffectiveAccess -ParameterFilter {
+                $TargetSid.Value -eq 'S-1-5-21-1-2-3-1001'
+            }
+            Should -Invoke Test-PSLocalSessionEffectiveAccess -ParameterFilter {
+                $TargetSid.Value -eq 'S-1-5-18'
+            }
+
+            Mock Test-PSLocalSessionEffectiveAccess {
+                $TargetSid.Value -eq 'S-1-5-21-1-2-3-1001'
+            }
+            Test-PSLocalSessionTargetCanRead `
+                -BootstrapScriptPath $script:BootstrapScriptPath -TargetSid $targetSid `
+                -LauncherScriptPath $script:VirtualLauncherScriptPath `
+                -LauncherSid $launcherSid | Should -BeFalse
+        }
+
         It 'passes the script path and arguments without inline code' {
             $bootstrapArguments = New-PSLocalSessionBootstrapArguments `
                 -PipeName 'PSLocalSession.session' `

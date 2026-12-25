@@ -186,20 +186,21 @@ script text:
 ```
 
 For `-CurrentUser`, the bootstrap is loaded from the module directory. For `-Credential` or
-built-in `-Identity`, a module under the caller profile is staged directly. For other
+built-in `-Identity`, a module under the caller profile is staged immediately. For other
 locations, the caller checks the target SID's effective read access to the bootstrap and
 pipe-helper files, and traverse access to their parent directories, using
 `GetEffectiveRightsFromAclW`. This does not require a token for the target account. If the
 check fails for any reason (including an unreachable domain group or an inherited deny
 ACE), the module treats it as no access and stages a copy under
-`%ProgramData%\PSLocalSession-<guid>` with a caller/target-only DACL. Virtual-account
-launches always stage a copy, including the launcher script and `VirtualLaunch.cs`, with a
-caller/target/`LocalSystem` DACL (the SYSTEM launcher reads the launcher and C# while the
-virtual target reads the bootstrap). The virtual-launch control pipe also includes
-`LocalSystem`, so the launcher can report a logon or CreateProcessAsUser failure before the
-target exists; session pipes remain target/caller only. The caller uses the module path
-when the target can read it, and removes any staged copy after the target reports
-readiness.
+`%ProgramData%\PSLocalSession-<guid>` with a caller/target-only DACL. For virtual-account
+launches, the check covers both the virtual target (bootstrap and pipe helpers) and
+`LocalSystem` (the launcher script and `VirtualLaunch.cs`); if either fails, the staged
+copy includes the launcher script and `VirtualLaunch.cs` with a caller/target/`LocalSystem`
+DACL (the SYSTEM launcher reads the launcher and C# while the virtual target reads the
+bootstrap). The virtual-launch control pipe also includes `LocalSystem`, so the launcher
+can report a logon or CreateProcessAsUser failure before the target exists; session pipes
+remain target/caller only. The caller uses the module path when the target and launcher
+can read it, and removes any staged copy after the target reports readiness.
 
 This keeps the command line under `CreateProcessWithLogonW`'s 1024-character limit and well
 under Task Scheduler's action-argument limit (`0x800700CE`). It also gives antivirus

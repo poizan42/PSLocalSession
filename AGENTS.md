@@ -119,8 +119,11 @@ logged-on session.
     7.1+, with no pipe-ACL types or `ReferencedAssemblies` needs; both
     `VirtualLauncher.ps1` and `VirtualLaunch.cs` must work with `-File` and `Add-Type -Path`
     on both editions.
-- Virtual launch always stages the static bootstrap, launcher, and C# helpers under
-  `%ProgramData%\PSLocalSession-<guid>` with caller/target/`LocalSystem` read access.
+- Virtual launch stages when the module is under the caller profile or when
+  `Test-PSLocalSessionTargetCanRead` cannot confirm that both the virtual target
+  (bootstrap/pipe helpers) and `LocalSystem` (launcher/`VirtualLaunch.cs`) can read and
+  traverse the module files. A staged copy is under `%ProgramData%\PSLocalSession-<guid>`
+  with caller/target/`LocalSystem` access.
 - Never run virtual accounts directly from `CreateProcessWithLogonW` or as a task
   principal; Task Scheduler rejects them and the VIRTUAL provider needs `SeTcbPrivilege`
   (SYSTEM). Do not bypass the SYSTEM worker or load the virtual profile from the caller.
